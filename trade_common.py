@@ -7,6 +7,7 @@ import okx.Trade as Trade
 import okx.MarketData as Market
 import okx.Account as Account
 import pandas as pd
+from filelock import FileLock, Timeout
 from common_utils import get_config
 
 # 设置代理（如果需要）
@@ -263,99 +264,75 @@ def log_order(log_item):
     # 确保temp目录存在
     os.makedirs(os.path.dirname(file_path), exist_ok=True)
 
-    # 尝试读取已有的日志内容
-    try:
-        if os.path.exists(file_path):
+    with FileLock(f"{file_path}.lock", timeout=5):
+        try:
             with open(file_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-        else:
+        except FileNotFoundError:
             data = []
-    except Exception:
-        data = []
-
-    # 追加日志
-    data.append(log_item)
-
-    # 写入文件（带缩进，保证JSON格式的可读性）
-    with open(file_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, indent=4)
+        data.append(log_item)
+        temporary_path = f"{file_path}.tmp"
+        with open(temporary_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=4)
+        os.replace(temporary_path, file_path)
 
 
-def place_order(inst_id, side, size, trade_action="open"):
-    """
-    以最优价格下单（市价单），支持开仓或平仓（双向持仓模式）。
-    每次调用都会将详细的订单信息保存到 temp/all_order.json 中。
+def place_order(inst_id, side, size, *, client_order_id, trade_action="open"):
+    """提交双向持仓市价单，返回 accepted、rejected 或 unknown。"""
+    if trade_action not in ("open", "close") or side not in ("buy", "sell"):
+        raise ValueError("无效的下单方向或交易动作")
 
-    :param inst_id: 交易对 (如 "BTC-USDT-SWAP")
-    :param side: 交易方向 ("buy" = 买入 / "sell" = 卖出)
-    :param size: 下单数量
-    :param trade_action: "open" (开仓) 或 "close" (平仓)
-    :return: 下单成功返回 True，否则返回 False
-    """
+    opens_or_closes_long = (side, trade_action) in (("buy", "open"), ("sell", "close"))
+    order_params = {
+        "instId": inst_id,
+        "tdMode": "cross",
+        "side": side,
+        "ordType": "market",
+        "sz": str(size),
+        "posSide": "long" if opens_or_closes_long else "short",
+        "clOrdId": client_order_id,
+    }
+    log_entry = {
+        "timestamp": datetime.now().isoformat(timespec="seconds"),
+        "inst_id": inst_id,
+        "trade_action": trade_action,
+        "order_params": order_params,
+    }
+    status = "unknown"
     try:
-        if trade_action not in ["open", "close"]:
-            raise ValueError("❌ trade_action 必须是 'open' 或 'close'")
+        response = tradeAPI.place_order(**order_params)
+        log_entry["order_response"] = response
+        item = (response.get("data") or [{}])[0]
+        order_code = item.get("sCode", "")
+        response_code = response.get("code", "")
+        if response_code == "0" and order_code == "0" and item.get("ordId"):
+            status = "accepted"
+        elif not item.get("ordId"):
+            # 交易所返回明确的业务拒单才能解除待核对状态。通用服务错误继续查单。
+            rejection_code = order_code if order_code not in ("", "0") else response_code
+            if rejection_code.startswith(("51", "52")) and rejection_code not in {
+                "51016", "51149", "51784",
+            }:
+                status = "rejected"
+    except Exception as error:
+        log_entry["error"] = str(error)
 
-        # 确定持仓方向（posSide）
-        if trade_action == "open":
-            pos_side = "long" if side == "buy" else "short"
-            reduce_only = "false"  # 开仓不需要 reduceOnly
-        else:  # 平仓
-            pos_side = "long" if side == "sell" else "short"
-            reduce_only = "true"  # 平仓需要 reduceOnly
-
-        # 构建市价单下单参数
-        order_params = {
-            "instId": inst_id,  # 交易对
-            "tdMode": "cross",  # 全仓模式
-            "side": side,  # 交易方向
-            "ordType": "market",  # 市价单（最优价格）
-            "sz": str(size),  # 下单量
-            "posSide": pos_side,  # 持仓方向（long = 多 / short = 空）
-            "reduceOnly": reduce_only  # 是否为平仓单
-        }
-
-        # 调用 OKX 下单 API
-        order = tradeAPI.place_order(**order_params)
-
-        # 构造日志记录
-        log_entry = {
-            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "inst_id": inst_id,
-            "side": side,
-            "size": size,
-            "trade_action": trade_action,
-            "order_params": order_params,
-            "order_response": order,
-            "order":order
-        }
-
-        # 判断下单结果
-        if order.get("code") != "0":
-            print(f"❌ {trade_action.upper()} {side.upper()} 市价单下单失败，错误信息：", order)
-            log_entry["result"] = False
-            log_order(log_entry)
-            return False, log_entry
-
-        log_entry["result"] = True
+    log_entry["status"] = status
+    try:
         log_order(log_entry)
-        return True, log_entry
+    except (OSError, ValueError, TypeError, Timeout) as error:
+        print(f"订单 {client_order_id} 写入日志失败: {error}")
+    return status
 
-    except Exception as e:
-        # 在异常时记录详细的错误日志
-        log_entry = {
-            "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "inst_id": inst_id,
-            "side": side,
-            "size": size,
-            "trade_action": trade_action,
-            "order_params": order_params if 'order_params' in locals() else None,
-            "error": str(e),
-            "result": False
-        }
-        print(f"❌ {trade_action.upper()} {side.upper()} 市价单下单失败，错误信息：", e)
-        log_order(log_entry)
-        return False
+
+def get_order_details(inst_id, client_order_id):
+    """按已持久化的客户订单号查询欧易订单状态。"""
+    response = tradeAPI.get_order(instId=inst_id, clOrdId=client_order_id)
+    if response.get("code") == "0" and response.get("data"):
+        details = response["data"][0]
+        if details.get("clOrdId") == client_order_id and details.get("instId") == inst_id:
+            return details
+    return None
 
 
 def get_total_usdt_equity():
@@ -431,12 +408,6 @@ def get_total_usdt_equity():
 
 
 if __name__ == '__main__':
-
-    # detail_res = tradeAPI.get_order(instId="BTC-USDT-SWAP", ordId=3355251858226679808)
-
-    # 获取最新数据
-    place_order("BTC-USDT-SWAP", "sell", 1, trade_action="open")  # 以最优价格开多 0.01 BTC
-
     total_equity = get_total_usdt_equity()
     if total_equity is not None:
         print(f"\n✅ 账户总权益 ≈ {total_equity:.2f} USDT")

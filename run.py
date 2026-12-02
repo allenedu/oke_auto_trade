@@ -33,12 +33,15 @@ import traceback
 import json
 import datetime
 import multiprocessing
+from decimal import Decimal
+from uuid import uuid4
 
 import numpy as np
 import pandas as pd
+from filelock import FileLock
 import os, signal
 
-from trade_common import LatestDataManager, place_order, get_train_data, get_total_usdt_equity
+from trade_common import LatestDataManager, get_order_details, place_order, get_train_data, get_total_usdt_equity
 
 
 # --------------------
@@ -113,6 +116,7 @@ class InstrumentTrader:
         self.instrument = instrument
         self.min_count = 0.01
         self.order_detail_map = {}
+        self.pending_order = None
         self.current_minute = None
         self.kai_target_price_info_map = {}
         self.pin_target_price_info_map = {}
@@ -313,64 +317,111 @@ class InstrumentTrader:
         else:
             raise ValueError(f"未知信号类型: {signal_type}")
 
-    def open_order(self, signal_name, price_val):
+    def open_order(self, signal_name):
+        if self.pending_order or signal_name in self.order_detail_map:
+            return
         is_reverse = self.kai_reverse_map.get(signal_name, False)
         side = "buy" if "long" in signal_name else "sell"
         if is_reverse:
             side = "buy" if side == "sell" else "sell"
-        pin_side = "sell" if side == "buy" else "buy"
-        result = place_order(self.instrument, side, self.min_count)
-        # 获取易读的当前时间
-        current_time_human = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
-        if result:
-            self.order_detail_map[signal_name] = {
-                "open_time": current_time_human,
-                "price": price_val,
-                "side": side,
-                "pin_side": pin_side,
-                "time": self.current_minute,
-                "size": self.min_count,
-            }
-            log_info(f"开仓成功 {side} {signal_name} for {self.instrument} 成交, 价格: {price_val}, 时间: {datetime.datetime.now()}")
-            self.save_order_detail_map()
+        self.submit_order(signal_name, side, self.min_count, "open")
 
-    def close_order(self, signal_name, price_val):
-        keys_to_remove = []
-        for kai_key, order in list(self.order_detail_map.items()):
-            current_minute_timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")  # 或者从 df 中获取最新的K线时间
-            if current_minute_timestamp == order["open_time"]:
-                log_info(f"当前时间与订单时间相同，跳过平仓: {current_minute_timestamp} == {order['time']}")
-                continue
-            pin_key = self.kai_pin_map.get(kai_key)
-            if pin_key == signal_name:
-                kai_price = order["price"]
-                side = order["side"]
-                result = place_order(
-                    self.instrument, order["pin_side"], order["size"], trade_action="close"
+    def close_order(self, signal_name):
+        current_minute = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+        for kai_key, position in list(self.order_detail_map.items()):
+            if self.pending_order:
+                return
+            if self.kai_pin_map.get(kai_key) == signal_name and position["open_time"] != current_minute:
+                self.submit_order(
+                    kai_key, position["pin_side"], position["size"], "close", pin_signal=signal_name
                 )
-                if result:
-                    keys_to_remove.append(kai_key)
-                    log_info(f"【平仓成功】 {pin_key} for {self.instrument} 开仓方向 {side}成交, 开仓价格: {kai_price} 平仓价格: {price_val}, 开仓时间: {order['open_time']} 平仓时间: {datetime.datetime.now()}")
-                    # 记录平仓订单详情
-                    close_record = {
-                        "instrument": self.instrument,
-                        'kai_signal': kai_key,
-                        "pin_signal": pin_key,
-                        "open_time": order["open_time"],
-                        "close_time": datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                        "open_price": kai_price,
-                        "close_price": price_val,
-                        "side": side,
-                        "pin_side": order["pin_side"],
-                        "size": order["size"],
-                    }
-                    self.record_closed_order(close_record)
-                else:
-                    log_error(f"❌ {pin_key} for {self.instrument} 平仓失败, 价格: {price_val}, 开仓价格: {kai_price}, 时间: {datetime.datetime.now()}")
-        if keys_to_remove:
-            for k in keys_to_remove:
-                self.order_detail_map.pop(k, None)
-            self.save_order_detail_map()
+
+    def submit_order(self, signal_name, side, size, trade_action, *, pin_signal=None):
+        quantity = Decimal(str(size))
+        if not quantity.is_finite() or quantity <= 0:
+            raise ValueError(f"{self.instrument} 下单量必须为正数: {size}")
+        pending = {
+            "client_order_id": uuid4().hex,
+            "signal_name": signal_name,
+            "side": side,
+            "size": format(quantity, "f"),
+            "trade_action": trade_action,
+            "pin_signal": pin_signal,
+        }
+        self.save_order_state(self.order_detail_map, pending)
+        status = place_order(
+            self.instrument, side, pending["size"],
+            client_order_id=pending["client_order_id"], trade_action=trade_action,
+        )
+        if status == "rejected":
+            self.save_order_state(self.order_detail_map, None)
+            log_warning(f"{self.instrument} {trade_action} 被拒单: {pending['client_order_id']}")
+            return
+        self.reconcile_pending_order()
+        if self.pending_order:
+            log_warning(f"{self.instrument} 等待欧易确认订单: {pending['client_order_id']}")
+
+    def reconcile_pending_order(self):
+        pending = self.pending_order
+        if not pending:
+            return
+        details = get_order_details(self.instrument, pending["client_order_id"])
+        if not details or details.get("state") not in ("filled", "canceled"):
+            return
+
+        filled_size = Decimal(details["accFillSz"] or "0")
+        requested_size = Decimal(pending["size"])
+        if not filled_size.is_finite() or not 0 <= filled_size <= requested_size:
+            raise ValueError(f"欧易返回无效成交数量: {pending['client_order_id']}")
+        if details["state"] == "filled" and filled_size != requested_size:
+            raise ValueError(f"欧易返回的完全成交数量与委托数量不符: {pending['client_order_id']}")
+        if not filled_size:
+            self.save_order_state(self.order_detail_map, None)
+            log_info(f"{self.instrument} 订单取消且无成交: {pending['client_order_id']}")
+            return
+
+        average_price = Decimal(details["avgPx"])
+        if not average_price.is_finite() or average_price <= 0:
+            raise ValueError(f"欧易返回无效成交均价: {pending['client_order_id']}")
+        fill_time = datetime.datetime.fromtimestamp(int(details["fillTime"]) / 1000)
+        signal = pending["signal_name"]
+        positions = self.order_detail_map.copy()
+        record = None
+        if pending["trade_action"] == "open":
+            side = pending["side"]
+            positions[signal] = {
+                "open_time": fill_time.strftime("%Y-%m-%d %H:%M"),
+                "price": str(average_price),
+                "side": side,
+                "pin_side": "sell" if side == "buy" else "buy",
+                "size": str(filled_size),
+            }
+        else:
+            position = positions[signal]
+            remaining = Decimal(str(position["size"])) - filled_size
+            if remaining < 0:
+                raise ValueError(f"平仓成交量超过本地持仓: {pending['client_order_id']}")
+            if remaining:
+                positions[signal] = {**position, "size": str(remaining)}
+            else:
+                del positions[signal]
+            record = {
+                "instrument": self.instrument,
+                "kai_signal": signal,
+                "pin_signal": pending["pin_signal"],
+                "open_time": position["open_time"],
+                "close_time": fill_time.strftime("%Y-%m-%d %H:%M:%S"),
+                "open_price": position["price"],
+                "close_price": str(average_price),
+                "side": position["side"],
+                "pin_side": position["pin_side"],
+                "size": str(filled_size),
+                "ord_id": details["ordId"],
+            }
+        self.save_order_state(positions, None)
+        if record:
+            self.record_closed_order(record)
+        log_info(f"{self.instrument} {pending['trade_action']} 成交 {filled_size} @ {average_price}，订单 {details['ordId']}")
 
     async def fetch_new_data(self, max_period):
         kai_column_list = self.strategy_df["kai_column"].unique().tolist()
@@ -383,6 +434,11 @@ class InstrumentTrader:
 
         while True:
             try:
+                if self.pending_order:
+                    self.reconcile_pending_order()
+                    if self.pending_order:
+                        await asyncio.sleep(1)
+                        continue
                 now = datetime.datetime.now()
                 if self.current_minute is None or now.minute != self.current_minute:
                     attempt = 0
@@ -410,7 +466,7 @@ class InstrumentTrader:
                                 signal_flag, target_price = self.compute_last_signal(df, kai)
                                 if signal_flag:
                                     detail_map[kai] = target_price
-                                    self.open_order(kai, target_price)
+                                    self.open_order(kai)
                             log_info(f"【{self.instrument}】 耗时: {int((datetime.datetime.now() - start_time).total_seconds() * 1000)}ms 需要close价格开仓的开仓信号:{len(need_close_kai)} {detail_map} 不需要close价格开仓的开仓信号: {len(not_need_close_kai)} {not_need_close_kai}")
 
                             need_close_pin = []
@@ -426,7 +482,7 @@ class InstrumentTrader:
                                 signal_flag, target_price = self.compute_last_signal(df, pin)
                                 if signal_flag:
                                     detail_map[pin] = target_price
-                                    self.close_order(pin, target_price)
+                                    self.close_order(pin)
                             log_info(f"【{self.instrument}】 耗时: {int((datetime.datetime.now() - start_time).total_seconds() * 1000)} ms 需要close价格开仓的平仓信号:{len(need_close_pin)} {detail_map} 不需要close价格开仓的平仓信号: {len(not_need_close_pin)} {not_need_close_pin}")
 
                             for kai in not_need_close_kai:
@@ -456,28 +512,39 @@ class InstrumentTrader:
                 self.pin_target_price_info_map = {}
                 self.kai_target_price_info_map = {}
                 log_error("Error in fetch_new_data", exc_info=True)
+                await asyncio.sleep(1)
 
-    def save_order_detail_map(self):
-        try:
-            if not os.path.exists("temp"):
-                os.makedirs("temp")
-            file_path = f"temp/order_detail_map_{self.instrument}.json"
-            with open(file_path, "w", encoding="utf-8") as f:
-                json.dump(self.order_detail_map, f, indent=4, ensure_ascii=False)
-        except Exception as e:
-            log_error("Error in save_order_detail_map", exc_info=True)
+    def save_order_state(self, positions, pending):
+        os.makedirs("temp", exist_ok=True)
+        file_path = f"temp/order_detail_map_{self.instrument}.json"
+        temporary_path = f"{file_path}.tmp"
+        with open(temporary_path, "w", encoding="utf-8") as f:
+            json.dump({"positions": positions, "pending_order": pending}, f, indent=4, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary_path, file_path)
+        self.order_detail_map = positions
+        self.pending_order = pending
 
     def load_order_detail_map(self):
         file_path = f"temp/order_detail_map_{self.instrument}.json"
-        if os.path.exists(file_path):
-            try:
-                with open(file_path, "r", encoding="utf-8") as f:
-                    self.order_detail_map.update(json.load(f))
-                log_info(f"✅ {self.instrument} 已加载之前的订单信息")
-            except Exception as e:
-                log_error(f"❌ {self.instrument} 加载订单信息失败", exc_info=True)
+        try:
+            with open(file_path, "r", encoding="utf-8") as f:
+                state = json.load(f)
+        except FileNotFoundError:
+            return
+        if not isinstance(state, dict):
+            raise ValueError(f"订单状态文件格式无效: {file_path}")
+        if "positions" in state:
+            self.order_detail_map = state["positions"]
+            self.pending_order = state["pending_order"]
         else:
-            self.order_detail_map.clear()
+            self.order_detail_map = state
+        if not isinstance(self.order_detail_map, dict):
+            raise ValueError(f"持仓记录格式无效: {file_path}")
+        log_info(f"✅ {self.instrument} 已加载之前的订单信息")
+        if self.pending_order:
+            log_warning(f"{self.instrument} 正在恢复待核对订单: {self.pending_order['client_order_id']}")
 
     def record_closed_order(self, record):
         """
@@ -546,9 +613,11 @@ class InstrumentTrader:
 
 def run_instrument(inst_info):
     instrument = inst_info['instrument']
-    log_info(f"【进程启动】开始处理 {instrument}")
-    trader = InstrumentTrader(instrument)
-    asyncio.run(trader.main_trading_loop(inst_info))
+    os.makedirs("temp", exist_ok=True)
+    with FileLock(f"temp/order_detail_map_{instrument}.lock", timeout=0):
+        log_info(f"【进程启动】开始处理 {instrument}")
+        trader = InstrumentTrader(instrument)
+        asyncio.run(trader.main_trading_loop(inst_info))
 
 def calc_leverage_metrics(agg_profit: np.ndarray,
                           agg_kai: np.ndarray,
