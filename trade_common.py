@@ -10,11 +10,7 @@ import pandas as pd
 from filelock import FileLock, Timeout
 from common_utils import get_config
 
-# 设置代理（如果需要）
-os.environ['HTTP_PROXY'] = 'http://127.0.0.1:7890'
-os.environ['HTTPS_PROXY'] = 'http://127.0.0.1:7890'
-
-flag = "0"  # 实盘: 0, 模拟盘: 1
+flag = {"live": "0", "demo": "1"}[os.environ.get("OKX_TRADING_MODE", "live")]
 
 # API 初始化
 if flag == "1":

@@ -112,8 +112,9 @@ true_leverage_map = {
 }
 
 class InstrumentTrader:
-    def __init__(self, instrument):
+    def __init__(self, instrument, state_directory="temp"):
         self.instrument = instrument
+        self.state_directory = state_directory
         self.min_count = 0.01
         self.order_detail_map = {}
         self.pending_order = None
@@ -515,8 +516,8 @@ class InstrumentTrader:
                 await asyncio.sleep(1)
 
     def save_order_state(self, positions, pending):
-        os.makedirs("temp", exist_ok=True)
-        file_path = f"temp/order_detail_map_{self.instrument}.json"
+        os.makedirs(self.state_directory, exist_ok=True)
+        file_path = os.path.join(self.state_directory, f"order_detail_map_{self.instrument}.json")
         temporary_path = f"{file_path}.tmp"
         with open(temporary_path, "w", encoding="utf-8") as f:
             json.dump({"positions": positions, "pending_order": pending}, f, indent=4, ensure_ascii=False)
@@ -527,7 +528,7 @@ class InstrumentTrader:
         self.pending_order = pending
 
     def load_order_detail_map(self):
-        file_path = f"temp/order_detail_map_{self.instrument}.json"
+        file_path = os.path.join(self.state_directory, f"order_detail_map_{self.instrument}.json")
         try:
             with open(file_path, "r", encoding="utf-8") as f:
                 state = json.load(f)
@@ -551,9 +552,8 @@ class InstrumentTrader:
         将平仓订单记录保存到文件中，文件路径 temp/closed_order_record_<instrument>.json
         """
         try:
-            if not os.path.exists("temp"):
-                os.makedirs("temp")
-            file_path = f"temp/closed_order_record_{self.instrument}.json"
+            os.makedirs(self.state_directory, exist_ok=True)
+            file_path = os.path.join(self.state_directory, f"closed_order_record_{self.instrument}.json")
             records = []
             if os.path.exists(file_path):
                 with open(file_path, "r", encoding="utf-8") as f:

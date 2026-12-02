@@ -1,0 +1,29 @@
+name: OKX Periodic Strategy
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '10,40 * * * *'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/okx-periodic-strategy.yml'
+      - 'periodic_okx_strategy.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: okx-periodic-strategy
+  cancel-in-progress: false
+
+jobs:
+  evaluation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Evaluate the periodic OKX strategy
+        run: python3 periodic_okx_strategy.py
