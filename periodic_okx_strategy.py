@@ -72,16 +72,26 @@ def request_history_page(cursor):
             time.sleep(2)
 
 
+def current_candles():
+    current_bar = int(time.time()) // BAR_SECONDS * BAR_SECONDS
+    rows = load_candles(INSTRUMENT, older_than=current_bar * 1000)
+    candles = [Candle(int(row[0]) // 1000, float(row[1]), float(row[4])) for row in rows]
+    if candles[-1].timestamp != current_bar - BAR_SECONDS:
+        raise ValueError("欧易尚未返回最新已收盘 K 线")
+    return candles
+
+
 def load_history():
-    candles = {}
-    cursor = None
+    recent = current_candles()
+    candles = {candle.timestamp: candle for candle in recent}
+    cursor = recent[0].timestamp * 1000
     while len(candles) < HISTORY_BARS:
         payload = request_history_page(cursor)
         rows = payload["data"]
         if payload["code"] != "0" or not rows:
             raise RuntimeError(f"欧易历史行情请求失败: {payload.get('msg') or payload['code']}")
         next_cursor = min(int(row[0]) for row in rows)
-        if cursor is not None and next_cursor >= cursor:
+        if next_cursor >= cursor:
             raise ValueError("欧易历史行情分页未返回更早的数据")
         cursor = next_cursor
         for row in rows:
@@ -95,9 +105,6 @@ def load_history():
     history = sorted(candles.values(), key=lambda candle: candle.timestamp)[-HISTORY_BARS:]
     if any(b.timestamp - a.timestamp != BAR_SECONDS for a, b in zip(history, history[1:])):
         raise ValueError("历史 K 线存在时间缺口")
-    age = time.time() - history[-1].timestamp - BAR_SECONDS
-    if not 0 <= age < BAR_SECONDS:
-        raise ValueError("欧易尚未返回最新已收盘 K 线")
     return history
 
 
@@ -285,8 +292,7 @@ def run_trader(mode, contracts):
                 expected = (int(time.time()) // BAR_SECONDS - 1) * BAR_SECONDS
                 if not trader.pending_order and expected > last_checked:
                     if STRATEGY_ID in trader.order_detail_map:
-                        row = load_candles(INSTRUMENT)[-1]
-                        history = [Candle(int(row[0]) // 1000, float(row[1]), float(row[4]))]
+                        history = current_candles()
                     else:
                         history = load_history()
                     timestamp = history[-1].timestamp

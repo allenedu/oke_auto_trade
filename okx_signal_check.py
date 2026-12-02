@@ -15,8 +15,11 @@ SHANGHAI = timezone(timedelta(hours=8))
 MARKET_URL = "https://www.okx.com/api/v5/market/candles"
 
 
-def load_candles(instrument):
-    query = urlencode({"instId": instrument, "bar": "30m", "limit": WINDOW + 2})
+def load_candles(instrument, *, older_than=None):
+    params = {"instId": instrument, "bar": "30m", "limit": WINDOW + 2}
+    if older_than is not None:
+        params["after"] = older_than
+    query = urlencode(params)
     request = Request(
         f"{MARKET_URL}?{query}",
         headers={"Accept": "application/json", "User-Agent": "OKXSignalCheck/1.0"},
