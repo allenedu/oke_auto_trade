@@ -25,6 +25,7 @@ VALIDATION_BARS = 240
 HISTORY_BARS = TREND_WINDOW + TRAIN_BARS + VALIDATION_BARS
 MAX_HOLD_BARS = 48
 STOP_LOSS = 0.02
+TAKE_PROFIT = 0.015
 COST_PER_SIDE = 0.0015
 MAX_DRAWDOWN = 0.08
 STRATEGY_ID = "periodic_mean_reversion_long"
@@ -117,7 +118,7 @@ def should_buy(close, prices, rule):
 def exit_reason(close, entry, held_bars):
     if close <= entry * (1 - STOP_LOSS):
         return "止损"
-    if close >= entry * 1.015:
+    if close >= entry * (1 + TAKE_PROFIT):
         return "止盈"
     if held_bars >= MAX_HOLD_BARS:
         return "持仓时间到期"
@@ -189,8 +190,8 @@ def can_enter(history, rule, validation):
     return should_buy(history[-1].close, [candle.close for candle in history[-TREND_WINDOW - 1:-1]], rule)
 
 
-def report(history):
-    rule, training, validation = select_rule(history)
+def report(history, selection=None):
+    rule, training, validation = select_rule(history) if selection is None else selection
     latest = history[-1]
     close_time = datetime.fromtimestamp(latest.timestamp + BAR_SECONDS, SHANGHAI)
     lines = [

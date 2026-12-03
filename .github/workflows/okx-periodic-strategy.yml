@@ -9,6 +9,10 @@ on:
     paths:
       - '.github/workflows/okx-periodic-strategy.yml'
       - 'periodic_okx_strategy.py'
+      - 'adaptive_okx_orders.py'
+      - 'run_adaptive_okx.py'
+      - 'trade_common.py'
+      - 'tests/test_adaptive_okx_orders.py'
 
 permissions:
   contents: read
@@ -26,4 +30,13 @@ jobs:
         with:
           persist-credentials: false
       - name: Evaluate the periodic OKX strategy
-        run: python3 periodic_okx_strategy.py
+        run: python3 run_adaptive_okx.py
+  order-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Simulate fills, cancellations and restarts
+        run: python3 -m unittest discover -s tests -v

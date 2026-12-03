@@ -273,8 +273,10 @@ def log_order(log_item):
         os.replace(temporary_path, file_path)
 
 
-def place_order(inst_id, side, size, *, client_order_id, trade_action="open"):
-    """提交双向持仓市价单，返回 accepted、rejected 或 unknown。"""
+def place_order(
+    inst_id, side, size, *, client_order_id, trade_action="open", limit_price=None, logger=log_order,
+):
+    """提交双向持仓市价单或 Post-only 限价单，返回提交状态。"""
     if trade_action not in ("open", "close") or side not in ("buy", "sell"):
         raise ValueError("无效的下单方向或交易动作")
 
@@ -283,11 +285,13 @@ def place_order(inst_id, side, size, *, client_order_id, trade_action="open"):
         "instId": inst_id,
         "tdMode": "cross",
         "side": side,
-        "ordType": "market",
+        "ordType": "market" if limit_price is None else "post_only",
         "sz": str(size),
         "posSide": "long" if opens_or_closes_long else "short",
         "clOrdId": client_order_id,
     }
+    if limit_price is not None:
+        order_params["px"] = str(limit_price)
     log_entry = {
         "timestamp": datetime.now().isoformat(timespec="seconds"),
         "inst_id": inst_id,
@@ -315,7 +319,7 @@ def place_order(inst_id, side, size, *, client_order_id, trade_action="open"):
 
     log_entry["status"] = status
     try:
-        log_order(log_entry)
+        logger(log_entry)
     except (OSError, ValueError, TypeError, Timeout) as error:
         print(f"订单 {client_order_id} 写入日志失败: {error}")
     return status
